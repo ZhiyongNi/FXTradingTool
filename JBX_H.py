@@ -699,7 +699,7 @@ if __name__ == "__main__":
     save_jbx_ensemble(
         models=models,
         save_path=r"jbx_usdcnh_1h_20261130.pt",
-        window_size=48,
+        window_size=72,
         ma_window=24,
         horizon=8,
         train_meta=train_meta,
