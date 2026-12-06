@@ -1,4 +1,5 @@
 import copy
+import time
 import numpy as np
 import pandas as pd
 import torch
@@ -415,7 +416,20 @@ def train_and_backtest_hourly_ensemble(
     feats_ensemble_64 = np.zeros((len(X_bt), 256), dtype=np.float64)
     models: list[PrecisionJBXResNet] = []
 
+    total_models = len(seeds)
+    total_epochs_all = total_models * epochs
+    total_batches_per_epoch = len(train_loader)
+    t_global_start = time.perf_counter()
+
+    def _fmt_duration(sec: float) -> str:
+        sec = max(0, int(round(sec)))
+        h, rem = divmod(sec, 3600)
+        m, s = divmod(rem, 60)
+        return f"{h}h{m:02d}m{s:02d}s" if h > 0 else f"{m:02d}m{s:02d}s"
+
     for idx, seed in enumerate(seeds, start=1):
+        t_model_start = time.perf_counter()
+        print(f"\n>>> 开始训练模型 [{idx}/{total_models}] (Seed={seed}) | 每轮 {total_batches_per_epoch} Batches", flush=True)
         set_seed(seed)
         model = PrecisionJBXResNet(in_channels=3, feat_dim=256, dropout_p=0.25).to(device)
         ema = ModelEMA(model, decay=ema_decay)
@@ -434,10 +448,11 @@ def train_and_backtest_hourly_ensemble(
 
         final_loss = 0.0
         for epoch in range(1, epochs + 1):
+            t_ep_start = time.perf_counter()
             model.train()
             running_loss = 0.0
             sample_count = 0
-            for bx, by in train_loader:
+            for b_idx, (bx, by) in enumerate(train_loader, start=1):
                 bx, by = bx.to(device), by.to(device)
                 optimizer.zero_grad(set_to_none=True)
                 logits = model(bx)
@@ -450,8 +465,32 @@ def train_and_backtest_hourly_ensemble(
                 running_loss += float(loss.item()) * len(by)
                 sample_count += len(by)
 
+                if epoch == 1 and (b_idx == 1 or b_idx % 10 == 0 or b_idx == total_batches_per_epoch):
+                    ep_elapsed = time.perf_counter() - t_ep_start
+                    print(
+                        f"    [首轮测速] Model {idx}/{total_models} | Epoch 1/{epochs} | "
+                        f"Batch {b_idx:2d}/{total_batches_per_epoch} | "
+                        f"BatchLoss={loss.item():.4f} | 本轮已耗时={ep_elapsed:.1f}s",
+                        flush=True,
+                    )
+
             scheduler.step()
             final_loss = running_loss / max(1, sample_count)
+
+            ep_sec = time.perf_counter() - t_ep_start
+            total_elapsed = time.perf_counter() - t_global_start
+            done_epochs = (idx - 1) * epochs + epoch
+            eta_sec = (total_elapsed / done_epochs) * (total_epochs_all - done_epochs)
+            cur_lr = optimizer.param_groups[0]["lr"]
+
+            if epoch == 1 or epoch % 5 == 0 or epoch == epochs:
+                print(
+                    f"  [Model {idx}/{total_models} | Epoch {epoch:2d}/{epochs}] "
+                    f"全局进度: {done_epochs:3d}/{total_epochs_all} ({done_epochs/total_epochs_all:5.1%}) | "
+                    f"TrainLoss={final_loss:.5f} | LR={cur_lr:.2e} | "
+                    f"单轮={ep_sec:.1f}s | 已耗时={_fmt_duration(total_elapsed)} | 预计剩余={_fmt_duration(eta_sec)}",
+                    flush=True,
+                )
 
         # 使用平滑收敛后的 EMA 权重进行高精度推理
         eval_model = ema.ema_model.to(device).eval()
@@ -472,7 +511,12 @@ def train_and_backtest_hourly_ensemble(
         feats_ensemble_64 += feats_np / len(seeds)
         models.append(eval_model.cpu())
 
-        print(f"  -> 模型 [{idx}/{len(seeds)}] (Seed={seed}) 训练完成 | 末轮训练 Loss = {final_loss:.5f}")
+        model_elapsed = time.perf_counter() - t_model_start
+        print(
+            f"  -> 模型 [{idx}/{total_models}] (Seed={seed}) 训练与回测完成 | "
+            f"末轮 Loss={final_loss:.5f} | 本模型耗时={_fmt_duration(model_elapsed)}",
+            flush=True,
+        )
 
     bt_df = pd.DataFrame(
         {
@@ -508,7 +552,7 @@ def export_and_print_signal_details(
     bear_param: float = 0.15,
     neutral_line: float = 0.50,
     spread_pips: float = 0.4,
-    csv_path: str = r"C:\Users\zhiyo\PycharmProjects\FXTradingTool\jbx_1h_signal_details.csv",
+    csv_path: str = "jbx_1h_signal_details.csv",
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     if len(bt_df) == 0:
         print("\n回测集为空，跳过信号明细导出。")
@@ -604,7 +648,7 @@ def save_jbx_ensemble(
 # ==============================================================================
 if __name__ == "__main__":
     raw_1h = load_hourly_fx_csv(r"USDJPY1H.csv")
-    print(f"加载小时级数据: {raw_1h.index.min()} 至 {raw_1h.index.max()} | 共 {len(raw_1h)} 根K线")
+    print(f"加载小时级数据: {raw_1h.index.min()} 至 {raw_1h.index.max()} | 共 {len(raw_1h)} 根K线", flush=True)
 
     # 1. 构建高分辨率 3 通道亚像素图像张量 (3, 128, 144)
     X_imgs, y_labels, valid_times, exit_times, fwd_rets = build_hourly_dataset(
@@ -615,10 +659,10 @@ if __name__ == "__main__":
         min_move_pips=3.0,
         img_height=128,
     )
-    print(f"生成高精度三通道图像张量: X.shape = {X_imgs.shape} | 正样本占比 = {y_labels.mean():.2%}")
+    print(f"生成高精度三通道图像张量: X.shape = {X_imgs.shape} | 正样本占比 = {y_labels.mean():.2%}", flush=True)
 
     # 2. 训练至 11 月 30 日结束，回测自 9 月 1 日开始
-    TRAIN_END_DATE = "2026-11-30 23:59:59"
+    TRAIN_END_DATE = "2026-08-31 23:59:59"
     BACKTEST_START_DATE = "2026-09-01 00:00:00"
 
     bt_df, bt_vectors, models, train_meta = train_and_backtest_hourly_ensemble(
@@ -698,7 +742,7 @@ if __name__ == "__main__":
     })
     save_jbx_ensemble(
         models=models,
-        save_path=r"jbx_usdcnh_1h_20261130.pt",
+        save_path=r"JBX_USDJPY_1h_20261202.pt",
         window_size=72,
         ma_window=24,
         horizon=8,
