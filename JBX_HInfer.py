@@ -36,7 +36,7 @@ BRANCH_OUTPUT_CSV = Path(r"USDJPY1H_next_hour_branches.csv")
 # 历史区间推理设置
 INFER_START = "2026-12-01 00:00:00"   # 历史纯样本外推理起始时间
 WARMUP_BARS = 120                     # 预热保留的K线根数（满足 72窗口 + 48慢速均线）
-BATCH_SIZE = 512                       # 适配10GB可用内存，峰值占用低于700MB
+BATCH_SIZE = 128                       # 适配10GB可用内存，峰值占用低于700MB
 SPREAD_PIPS = 0.2                     # 点差扣除（pips）
 
 # 下一小时“价格分支预测”参数设置
